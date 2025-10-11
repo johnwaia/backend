@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Horaires par arrêt</title>
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 24px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
+    input, button, select { padding: 10px 12px; border-radius: 10px; border: 1px solid #ddd; }
+    button { cursor: pointer; background: #f7f7f7; }
+    button:hover { background: #f0f0f0; }
+    .card { border: 1px solid #eee; border-radius: 12px; padding: 12px; }
+    .item { padding: 8px 0; border-bottom: 1px dashed #eee; }
+    .item:last-child { border-bottom: none; }
+    .muted { color: #666; font-size: 12px; }
+    .error { color: #b00020; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <h1>Horaires par arrêt</h1>
+
+  <!-- Étape A : Trouver une stop_area -->
+  <div class="card">
+    <div class="row">
+      <input id="q" placeholder="Rechercher une zone d’arrêt (ex: 'Châtelet')" />
+      <button id="btnSearchArea">Rechercher</button>
+      <input id="areaId" placeholder="... ou coller un stopAreaId (stop_area:IDFM:xxxxx)" style="flex:1" />
+      <button id="btnUseArea">Utiliser cet ID</button>
+    </div>
+    <div id="areas" class="grid"></div>
+    <div id="areaError" class="error" hidden></div>
+  </div>
+
+  <!-- Étape B : Boutons des arrêts (stop_points) -->
+  <div class="card" style="margin-top:12px">
+    <div class="muted">Stop area sélectionnée : <span id="currentArea">—</span></div>
+    <div id="stopPoints" class="grid"></div>
+    <div id="spError" class="error" hidden></div>
+  </div>
+
+  <!-- Étape C : Horaires de l’arrêt sélectionné -->
+  <div class="card" style="margin-top:12px">
+    <div class="muted">Arrêt sélectionné : <span id="currentStop">—</span></div>
+    <div id="departures"></div>
+    <div id="depError" class="error" hidden></div>
+  </div>
+
+<script>
+const $q = document.getElementById('q');
+const $areas = document.getElementById('areas');
+const $areaError = document.getElementById('areaError');
+const $currentArea = document.getElementById('currentArea');
+
+const $stopPoints = document.getElementById('stopPoints');
+const $spError = document.getElementById('spError');
+
+const $departures = document.getElementById('departures');
+const $depError = document.getElementById('depError');
+const $areaId = document.getElementById('areaId');
+const $btnUseArea = document.getElementById('btnUseArea');
+
+document.getElementById('btnSearchArea').onclick = async () => {
+  $areaError.hidden = true;
+  $areas.innerHTML = '';
+  try {
+    const res = await fetch(`/api/stop-areas?q=${encodeURIComponent($q.value.trim())}&count=8`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    const places = Array.isArray(json.places) ? json.places : [];
+    const areas = places.map(p => p.stop_area).filter(Boolean)
+      .map(sa => ({ id: sa.id, label: sa.label || sa.name || sa.id }));
+
+    if (areas.length === 0) {
+      $areas.innerHTML = '<div class="muted">Aucune zone trouvée.</div>';
+      return;
+    }
+
+    areas.forEach(a => {
+      const btn = document.createElement('button');
+      btn.textContent = a.label;
+      btn.onclick = () => loadStopPoints(a.id, a.label);
+      $areas.appendChild(btn);
+    });
+  } catch (e) {
+    $areaError.textContent = e.message;
+    $areaError.hidden = false;
+  }
+};
+
+$btnUseArea.onclick = () => {
+  const id = $areaId.value.trim();
+  if (id) loadStopPoints(id, id);
+};
+
+async function loadStopPoints(stopAreaId, label) {
+  $currentArea.textContent = label;
+  $stopPoints.innerHTML = '';
+  $spError.hidden = true;
+  $departures.innerHTML = '';
+  document.getElementById('currentStop').textContent = '—';
+
+  try {
+    const res = await fetch(`/api/stop-area/${encodeURIComponent(stopAreaId)}/stop-points?count=200`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+
+    // Supporte { stop_points:[...] } ou { stop_points:{...}} ou autre
+    const stopPoints = Array.isArray(json.stop_points) ? json.stop_points
+                     : Array.isArray(json) ? json
+                     : [];
+
+    if (stopPoints.length === 0) {
+      $stopPoints.innerHTML = '<div class="muted">Aucun arrêt dans cette zone.</div>';
+      return;
+    }
+
+    stopPoints.forEach(sp => {
+      const id = sp.id || sp.stop_point?.id;
+      const label = sp.label || sp.name || sp.stop_point?.label || id;
+      const btn = document.createElement('button');
+      btn.textContent = label;
+      btn.onclick = () => loadDepartures(id, label);
+      $stopPoints.appendChild(btn);
+    });
+  } catch (e) {
+    $spError.textContent = e.message;
+    $spError.hidden = false;
+  }
+}
+
+async function loadDepartures(stopPointId, label) {
+  document.getElementById('currentStop').textContent = label || stopPointId;
+  $departures.innerHTML = '';
+  $depError.hidden = true;
+
+  try {
+    const res = await fetch(`/api/stop-point/${encodeURIComponent(stopPointId)}/departures?count=6`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+
+    // Supporte { departures:[...] } ou { items:[...] } ou liste simple
+    const items = Array.isArray(data.departures) ? data.departures
+                : Array.isArray(data.items) ? data.items
+                : Array.isArray(data) ? data
+                : [];
+
+    if (items.length === 0) {
+      $departures.innerHTML = '<div class="muted">Aucun départ pour cet arrêt.</div>';
+      return;
+    }
+
+    $departures.innerHTML = items.map(it => {
+      const line = it.line || it.route_short_name || it.code || '—';
+      const headsign = it.headsign || it.destination || it.direction || '';
+      const when = (it.inMinutes != null) ? `dans ${it.inMinutes} min` : (it.dateTime || it.departure_date_time || '');
+      const real = (it.realtime === true || it.real_time === true) ? ' (temps réel)' : '';
+      return `<div class="item"><strong>Ligne ${line}</strong> → ${headsign} <span class="muted">• ${when}${real}</span></div>`;
+    }).join('');
+  } catch (e) {
+    $depError.textContent = e.message;
+    $depError.hidden = false;
+  }
+}
+</script>
+</body>
+</html>

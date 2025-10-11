@@ -1,78 +1,77 @@
-// src/main/java/com/example/demo/services/DepartureMapper.java
 package com.example.demo.services;
 
 import com.example.demo.view.DepartureView;
+import com.fasterxml.jackson.databind.JsonNode;
 
 import java.time.*;
 import java.time.format.DateTimeFormatter;
-import java.util.*;
-import java.util.stream.Stream;
+import java.util.ArrayList;
+import java.util.List;
 
-public final class DepartureMapper {
-    private DepartureMapper() {}
+public class DepartureMapper {
 
-    private static final DateTimeFormatter NAVITIA_FMT =
-            DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss");
     private static final ZoneId PARIS = ZoneId.of("Europe/Paris");
+    private static final DateTimeFormatter NAVITIA_DT = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss");
+    private static final DateTimeFormatter HHMM = DateTimeFormatter.ofPattern("HH:mm");
 
-    public static List<DepartureView> mapDepartures(Object primResponse) {
-        // Ici, pars(e) ta réponse PRIM telle que tu la reçois.
-        // Si tu utilises déjà un POJO pour la réponse, remplace par des getters.
-        // Exemple avec JsonNode (si tu as Jackson):
-        //
-        // JsonNode root = (JsonNode) primResponse;
-        // JsonNode items = root.path("items");
-        //
-        // Ci-dessous, je montre une version "pseudo-code" à adapter.
-        return extractDepartures(primResponse)
-                .map(dep -> {
-                    String line = get(dep, "display_informations.code");
-                    String headsign = get(dep, "display_informations.headsign");
-                    String direction = get(dep, "display_informations.direction");
-                    String hex = "#" + safeHex(get(dep, "display_informations.color"));
-                    String textHex = "#" + safeHex(get(dep, "display_informations.text_color"));
-                    String rawDate = get(dep, "stop_date_time.departure_date_time"); // ex: 20251003T201000
-                    String freshness = get(dep, "stop_date_time.data_freshness");     // "realtime" ou "base_schedule"
+    public static List<DepartureView> toViews(JsonNode root) {
+        List<DepartureView> out = new ArrayList<>();
+        if (root == null) return out;
+        JsonNode deps = root.get("departures");
+        if (deps == null || !deps.isArray()) return out;
 
-                    LocalDateTime ldt = LocalDateTime.parse(rawDate, NAVITIA_FMT);
-                    ZonedDateTime zdt = ldt.atZone(PARIS);
+        ZonedDateTime now = ZonedDateTime.now(PARIS);
 
-                    long mins = Duration.between(ZonedDateTime.now(PARIS), zdt).toMinutes();
+        for (JsonNode d : deps) {
+            DepartureView v = new DepartureView();
 
-                    return new DepartureView(
-                            line,
-                            headsign,
-                            direction,
-                            zdt,
-                            mins,
-                            hex,
-                            textHex,
-                            "realtime".equalsIgnoreCase(freshness)
-                    );
-                })
-                .sorted(Comparator.comparing(DepartureView::dateTime))
-                .toList();
+            // stop point
+            JsonNode sp = d.path("stop_point");
+            v.stopPointId = txt(sp, "id");
+            v.stopName    = txt(sp, "name");
+
+            // display info
+            JsonNode di = d.path("display_informations");
+            v.lineCode  = txt(di, "code");
+            v.lineColor = hexOrNull(txt(di, "color"));
+            v.textColor = hexOrNull(txt(di, "text_color"));
+            v.headsign  = txt(di, "headsign");
+            v.direction = txt(di, "direction");
+            v.network   = txt(di, "network");
+            v.company   = txt(di, "company");
+
+            // time
+            JsonNode sdt = d.path("stop_date_time");
+            String dtStr = txt(sdt, "departure_date_time");
+            v.dataFreshness = txt(sdt, "data_freshness");
+
+            if (dtStr != null && !dtStr.isBlank()) {
+                LocalDateTime ldt = LocalDateTime.parse(dtStr, NAVITIA_DT);
+                ZonedDateTime zdt = ldt.atZone(PARIS);
+                v.departureIso  = zdt.toString();
+                v.departureHHmm = zdt.format(HHMM);
+                v.inMinutes     = Math.max(0, Duration.between(now, zdt).toMinutes());
+            } else {
+                v.departureIso  = null;
+                v.departureHHmm = null;
+                v.inMinutes     = -1;
+            }
+
+            out.add(v);
+        }
+        return out;
     }
 
-    // ---- helpers (à implémenter selon ton type de réponse) ----
-    private static Stream<Object> extractDepartures(Object primResponse) {
-        // Retourne un Stream de "departure" (chaque objet de la clé "departures")
-        // Exemple si tu utilises JsonNode:
-        // return StreamSupport.stream(root.path("items").spliterator(), false)
-        //        .flatMap(item -> StreamSupport.stream(item.path("departures").spliterator(), false))
-        //        .map(node -> (Object) node);
-        throw new UnsupportedOperationException("Implémente extractDepartures en fonction de ton modèle JSON");
+    private static String txt(JsonNode node, String field) {
+        JsonNode n = node == null ? null : node.get(field);
+        return (n == null || n.isNull()) ? null : n.asText();
     }
 
-    private static String get(Object node, String dottedPath) {
-        // Récupère une string dans l’objet JSON/POJO via un "dotted path".
-        // Implémente selon ta stack (JsonNode, Map, POJO…)
-        throw new UnsupportedOperationException("Implémente get(...) en fonction de ton modèle JSON");
-    }
-
-    private static String safeHex(String s) {
-        if (s == null || s.isBlank()) return "000000";
-        // Les couleurs PRIM arrivent sans "#", on le rajoute plus haut.
-        return s.trim().replace("#", "");
+    private static String hexOrNull(String s) {
+        if (s == null || s.isBlank()) return null;
+        // Navitia envoie "FF7E2E" → on renvoie "#FF7E2E"
+        if (s.startsWith("#")) return s;
+        if (s.matches("(?i)^[0-9a-f]{6}$")) return "#" + s;
+        return s;
     }
 }
