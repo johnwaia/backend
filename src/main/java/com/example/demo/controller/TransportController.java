@@ -59,6 +59,79 @@ public class TransportController {
                         Mono.just(ResponseEntity.status(502).body(safeJson(ex.getBody(), "upstream_error"))));
     }
 
+    // Recherche de stop_areas (utilisé par index.html)
+        @GetMapping("/stop-areas")
+        public Mono<ResponseEntity<JsonNode>> searchStopAreas(
+                @RequestParam String q,
+                @RequestParam(defaultValue = "8") int count
+        ) {
+        // on réutilise searchPlaces côté service avec le type "stop_area"
+        return transportService.searchPlaces(q, "stop_area")
+                .map(ResponseEntity::ok)
+                .onErrorResume(com.example.demo.config.NotFoundOnPrimException.class, ex ->
+                        Mono.just(ResponseEntity.status(404).body(safeJson(ex.getBody(), "upstream_not_found"))))
+                .onErrorResume(com.example.demo.config.UpstreamPrimException.class, ex ->
+                        Mono.just(ResponseEntity.status(502).body(safeJson(ex.getBody(), "upstream_error"))));
+        }
+
+        // Endpoint "smart": l'utilisateur tape n'importe quoi (nom, 22010, stop_point:IDFM:22010, stop_area:IDFM:71033)
+        @GetMapping(value = "/resolve", produces = "application/json; charset=UTF-8")
+        public Mono<ResponseEntity<Object>> resolveAndRoute(
+                @RequestParam String q,
+                @RequestParam(defaultValue = "6") int count
+        ) {
+        String raw = q == null ? "" : q.trim();
+
+        // 1) ID complet stop_point → départs (DTO)
+        if (raw.startsWith("stop_point:")) {
+                return transportService.departuresFromStopPointReactive(raw, count)
+                        .map(com.example.demo.services.DepartureMapper::toViews)              // Mono<List<DepartureView>>
+                        .map(list -> ResponseEntity.ok((Object) list))                        // ResponseEntity<Object>
+                        .onErrorResume(com.example.demo.config.NotFoundOnPrimException.class,
+                                ex -> Mono.just(ResponseEntity.status(404).body((Object) safeJson(ex.getBody(), "upstream_not_found"))))
+                        .onErrorResume(com.example.demo.config.UpstreamPrimException.class,
+                                ex -> Mono.just(ResponseEntity.status(502).body((Object) safeJson(ex.getBody(), "upstream_error"))));
+        }
+
+        // 2) ID complet stop_area → liste des stop_points
+        if (raw.startsWith("stop_area:")) {
+                return transportService.stopPointsOfArea(raw, 200)                            // Mono<JsonNode>
+                        .map(json -> ResponseEntity.ok((Object) json))                        // ResponseEntity<Object>
+                        .onErrorResume(com.example.demo.config.NotFoundOnPrimException.class,
+                                ex -> Mono.just(ResponseEntity.status(404).body((Object) safeJson(ex.getBody(), "upstream_not_found"))))
+                        .onErrorResume(com.example.demo.config.UpstreamPrimException.class,
+                                ex -> Mono.just(ResponseEntity.status(502).body((Object) safeJson(ex.getBody(), "upstream_error"))));
+        }
+
+        // 3) Numérique "22010" → tenter comme stop_point:IDFM:22010, sinon fallback en stop_area
+        if (raw.matches("^\\d{4,6}$")) {
+                String sp = "stop_point:IDFM:" + raw;
+                return transportService.departuresFromStopPointReactive(sp, count)
+                        .map(com.example.demo.services.DepartureMapper::toViews)              // Mono<List<DepartureView>>
+                        .map(list -> ResponseEntity.ok((Object) list))                        // ResponseEntity<Object>
+                        .onErrorResume(com.example.demo.config.NotFoundOnPrimException.class, ex ->
+                                transportService.stopPointsOfArea("stop_area:IDFM:" + raw, 200)
+                                        .map(json -> ResponseEntity.ok((Object) json))
+                                        .onErrorResume(com.example.demo.config.NotFoundOnPrimException.class,
+                                                ex2 -> Mono.just(ResponseEntity.status(404).body((Object) safeJson(ex.getBody(), "upstream_not_found"))))
+                                        .onErrorResume(com.example.demo.config.UpstreamPrimException.class,
+                                                ex2 -> Mono.just(ResponseEntity.status(502).body((Object) safeJson(ex.getBody(), "upstream_error"))))
+                        )
+                        .onErrorResume(com.example.demo.config.UpstreamPrimException.class,
+                                ex -> Mono.just(ResponseEntity.status(502).body((Object) safeJson(ex.getBody(), "upstream_error"))));
+        }
+
+        // 4) Nom libre → renvoyer les "places" (stop_area + stop_point)
+        return transportService.searchPlaces(raw, "stop_area", "stop_point")              // Mono<JsonNode>
+                .map(json -> ResponseEntity.ok((Object) json))
+                .onErrorResume(com.example.demo.config.NotFoundOnPrimException.class,
+                        ex -> Mono.just(ResponseEntity.status(404).body((Object) safeJson(ex.getBody(), "upstream_not_found"))))
+                .onErrorResume(com.example.demo.config.UpstreamPrimException.class,
+                        ex -> Mono.just(ResponseEntity.status(502).body((Object) safeJson(ex.getBody(), "upstream_error"))));
+        }
+
+
+
     /**
      * Endpoint "safe" : tente stop_point puis fallback stop_area si 404.
      * Ex: GET /api/departures?id=stop_point:IDFM:22010&count=3
