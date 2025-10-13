@@ -9,6 +9,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
 
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -147,5 +149,33 @@ public class TransportService {
     return primGetJson(path, params);
 } 
 
+    public Mono<JsonNode> departures(String fromStopPointId, String datetimeIso, Integer durationSec, boolean realtime) {
+        Map<String, String> q = new LinkedHashMap<>();
+        // PRIM Navitia accepte soit /stop_points/{id}/departures, soit /departures?from=stop_point:IDFM:...
+        // On passe par le paramètre 'from' pour rester homogène à ton code.
+        q.put("from", fromStopPointId);
+        if (datetimeIso != null && !datetimeIso.isBlank()) q.put("datetime", datetimeIso);
+        if (durationSec != null && durationSec > 0) q.put("duration", String.valueOf(durationSec));
+        if (realtime) q.put("data_freshness", "realtime");
+        String[] path = {"navitia", "departures"};
+        return primGetJson(path, q);
+    }
+
+    /** Calcule une fenêtre "fin de service": de 'datetime' (ou maintenant) jusqu'à J+1 03:59:59 Paris. */
+    private static String endOfServiceIso(String startIso) {
+        ZoneId PARIS = ZoneId.of("Europe/Paris");
+        ZonedDateTime start = (startIso == null || startIso.isBlank())
+                ? ZonedDateTime.now(PARIS)
+                : ZonedDateTime.parse(startIso);
+        ZonedDateTime end = start.withHour(3).withMinute(59).withSecond(59);
+        if (!end.isAfter(start)) end = end.plusDays(1); // si on est déjà après 04h, prendre demain 03:59
+        return end.toString();
+    }
+
+    private static int secondsBetween(String startIso, String endIso) {
+        ZonedDateTime s = ZonedDateTime.parse(startIso);
+        ZonedDateTime e = ZonedDateTime.parse(endIso);
+        return (int) java.time.Duration.between(s, e).getSeconds();
+    }
 
 }
