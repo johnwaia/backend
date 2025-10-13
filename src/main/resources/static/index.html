@@ -50,11 +50,16 @@
     <h1>Départs IDFM</h1>
 
     <div class="card">
-      <div class="row">
-        <input id="q" type="text" placeholder="Nom, numéro (22010), stop_point:IDFM:..., stop_area:IDFM:..." />
-        <button id="go">Rechercher</button>
-        <button id="ex" class="secondary" title="Exemple Bastille M5">Exemple</button>
-      </div>
+    <!-- … -->
+    <div class="row">
+      <input id="q" type="text" placeholder="Nom, numéro (22010), stop_point:IDFM:..., stop_area:IDFM:..." />
+      <button id="go">Rechercher</button>
+      <button id="ex" class="secondary" title="Exemple Bastille M5">Exemple</button>
+
+      <!-- 👇 Nouveau bouton -->
+      <button id="to-journeys" class="secondary" title="Aller aux itinéraires">Itinéraires</button>
+    </div>
+    <!-- … -->
       <div class="muted">Astuce : essaye <code>stop_point:IDFM:22010</code>, <code>stop_area:IDFM:463564</code>, <code>22010</code> ou <code>Bastille</code>.</div>
     </div>
 
@@ -289,6 +294,16 @@ function toggleGroup(id){
 function showInfo(msg){ $out.innerHTML = `<div class="muted">${esc(msg)}</div>`; }
 function showError(msg){ $out.innerHTML = `<div class="error">${esc(msg)}</div>`; }
 function esc(s){ return (s??'').toString().replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'); }
+const $toJourneys = document.getElementById('to-journeys');
+
+// Navigue vers journeys.html (sans React)
+$toJourneys.onclick = () => {
+  // Optionnel : si vous voulez pré-remplir “from” dans journeys.html avec ce que l’utilisateur a tapé :
+  const from = $q.value.trim();
+  const base = '/journeys.html';
+  const url  = from ? `${base}?from=${encodeURIComponent(from)}` : base;
+  window.location.href = url;
+};
 </script>
 
 </body>

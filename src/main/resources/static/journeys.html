@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <title>Itinéraires – Métro/RER</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root {
+      --bg: #0b0d12;
+      --card: #121722;
+      --muted: #8ea0b6;
+      --text: #e9f0fb;
+      --accent: #4da3ff;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --chip-bg: #1f2937;
+      --border: #233047;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial;
+      background: linear-gradient(180deg, #0b0d12, #0e1420 30%, #0b0d12);
+      color: var(--text);
+    }
+    .container { max-width: 1100px; margin: 32px auto; padding: 0 16px; }
+    h1 { margin: 0 0 16px; font-weight: 700; letter-spacing: .2px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px; padding: 16px;
+      box-shadow: 0 10px 30px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.02);
+    }
+    form {
+      display: grid; grid-template-columns: 1fr 1fr auto; gap: 12px; align-items: end;
+    }
+    label { display: block; font-size: .85rem; color: var(--muted); margin-bottom: 6px; }
+    input[type="text"], input[type="datetime-local"], select {
+      width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+      background: #0f1420; color: var(--text); outline: none;
+    }
+    .btn {
+      padding: 10px 14px; border-radius: 10px; border: 1px solid #2b3b57;
+      background: linear-gradient(180deg, #1a2b49, #14243f); color: white; font-weight: 600; cursor: pointer;
+    }
+    .btn:disabled { opacity: .6; cursor: not-allowed; }
+    .helper { margin-top: 8px; font-size: .85rem; color: var(--muted); }
+    .results { margin-top: 18px; }
+    table { width: 100%; border-collapse: collapse; overflow: hidden; border-radius: 12px; }
+    thead th {
+      text-align: left; font-size: .9rem; color: var(--muted); font-weight: 600; padding: 10px 12px;
+      border-bottom: 1px solid var(--border); background: #0f1622;
+    }
+    tbody td {
+      padding: 12px; border-bottom: 1px solid var(--border); vertical-align: top;
+    }
+    tbody tr:hover { background: rgba(255,255,255,0.02); }
+    .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 999px;
+      background: var(--chip-bg); border: 1px solid var(--border); font-size: .85rem;
+    }
+    .line-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    details { margin-top: 6px; }
+    details > summary {
+      cursor: pointer; list-style: none; color: var(--accent); font-size: .9rem;
+    }
+    details > summary::marker, details > summary::-webkit-details-marker { display:none; }
+    .muted { color: var(--muted); font-size: .85rem; }
+    .status { font-size: .8rem; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); }
+    .status.ok { color: var(--ok); border-color: rgba(34,197,94,.3); }
+    .status.warn { color: var(--warn); border-color: rgba(245,158,11,.3); }
+    .status.err { color: var(--err); border-color: rgba(239,68,68,.3); }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 6px; }
+    .small { font-size: .85rem; color: var(--muted); }
+    .right { text-align: right; }
+    .nowrap { white-space: nowrap; }
+    .rowhead { font-weight: 600; }
+    .badge { background: #122036; border: 1px solid var(--border); padding: 2px 6px; border-radius: 6px; font-size: .8rem; color: var(--muted);}
+    .hint { margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Itinéraires (métro/RER) – Île-de-France</h1>
+    <div class="card">
+      <form id="form">
+        <div>
+          <label for="from">Départ</label>
+          <input id="from" type="text" placeholder="ex. Bastille" required />
+        </div>
+        <div>
+          <label for="to">Arrivée</label>
+          <input id="to" type="text" placeholder="ex. République" required />
+        </div>
+        <div>
+          <label for="datetime">Date & heure (optionnel)</label>
+          <input id="datetime" type="datetime-local" />
+        </div>
+        <button id="submit" class="btn" type="submit">Chercher</button>
+      </form>
+      <div class="helper">
+        Astuce : vous pouvez aussi tester <button type="button" class="btn" id="fillExample">Bastille → République</button>
+        <span class="badge">tri&nbsp;: plus rapide → plus lent</span>
+      </div>
+
+      <div class="results" id="results"></div>
+    </div>
+  </div>
+
+  <script>
+    // --- Helpers ---
+    function stripZone(iso) {
+      // ex "2025-10-13T11:37+02:00[Europe/Paris]" -> "2025-10-13T11:37+02:00"
+      return (iso || "").replace(/\[[^\]]+\]$/,'');
+    }
+    function fmtTime(iso) {
+      if (!iso) return '—';
+      const d = new Date(stripZone(iso));
+      if (isNaN(d.getTime())) return '—';
+      return d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    }
+    function fmtDur(sec) {
+      if (sec == null) return '—';
+      const m = Math.round(sec / 60);
+      const h = Math.floor(m / 60);
+      const mm = (m % 60).toString().padStart(2,'0');
+      return h > 0 ? `${h}h${mm}` : `${m} min`;
+    }
+    function uniqLines(sections) {
+      const lines = [];
+      const seen = new Set();
+      (sections || []).forEach(s => {
+        if (s.type === 'public_transport' && s.lineCode) {
+          const key = s.lineCode + '|' + (s.lineColor || '');
+          if (!seen.has(key)) { seen.add(key); lines.push(s); }
+        }
+      });
+      return lines;
+    }
+    function htmlEscape(s) {
+      return (s ?? '').toString()
+        .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');
+    }
+
+    function renderTable(data) {
+      if (!Array.isArray(data) || data.length === 0) {
+        return `<p class="muted">Aucun itinéraire trouvé. Essayez d’être plus précis (ex. “Châtelet – Les Halles”).</p>`;
+      }
+
+      const rows = data.map((j, idx) => {
+        const lines = uniqLines(j.sections);
+        const chips = lines.map(l => {
+          const color = l.lineColor || '#666';
+          const textColor = l.textColor || '#000';
+          const code = htmlEscape(l.lineCode);
+          return `<span class="chip"><span class="line-dot" style="background:${color};"></span><span style="color:${textColor}; font-weight:700;">${code}</span></span>`;
+        }).join('') || `<span class="muted">—</span>`;
+
+        // détail des sections
+        const secRows = (j.sections || []).map(s => {
+          const mode = s.mode || (s.type === 'street_network' ? 'Marche' : (s.type || ''));
+          const from = htmlEscape(s.fromName || '');
+          const to   = htmlEscape(s.toName || '');
+          return `
+            <tr>
+              <td class="small nowrap">${fmtTime(s.departureIso)}</td>
+              <td class="small">${htmlEscape(mode)}</td>
+              <td class="small">${from} → ${to}</td>
+              <td class="small right nowrap">${fmtDur(s.durationSec)}</td>
+            </tr>`;
+        }).join('');
+
+        const transfers = j.nbTransfers ?? 0;
+        const statusClass = transfers === 0 ? 'ok' : (transfers === 1 ? 'warn' : 'err');
+        const statusText = transfers === 0 ? 'direct' : `${transfers} correspondance${transfers>1?'s':''}`;
+
+        return `
+          <tr>
+            <td class="rowhead">${idx + 1}</td>
+            <td class="nowrap">${fmtTime(j.departureIso)} → ${fmtTime(j.arrivalIso)}</td>
+            <td class="nowrap">${fmtDur(j.durationSec)}</td>
+            <td><span class="status ${statusClass}">${statusText}</span></td>
+            <td><div class="chips">${chips}</div>
+              <details>
+                <summary>Voir le détail</summary>
+                <table>
+                  <thead>
+                    <tr><th class="small">Départ</th><th class="small">Mode</th><th class="small">Segment</th><th class="small right">Durée</th></tr>
+                  </thead>
+                  <tbody>${secRows}</tbody>
+                </table>
+              </details>
+            </td>
+          </tr>`;
+      }).join('');
+
+      return `
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Heures</th>
+              <th>Durée</th>
+              <th>Changements</th>
+              <th>Lignes & détails</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>`;
+    }
+
+    async function fetchJourneys(fromQ, toQ, datetime) {
+      // On utilise l’endpoint qui résout texte → ID/coord puis calcule
+      const params = new URLSearchParams({ fromQ, toQ, count: '5' });
+      if (datetime) params.set('datetime', datetime);
+      const url = `/api/resolve-journeys?${params.toString()}`;
+      const res = await fetch(url);
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`HTTP ${res.status} – ${text}`);
+      }
+      return res.json();
+    }
+
+    // --- UI wiring ---
+    const form = document.getElementById('form');
+    const fromEl = document.getElementById('from');
+    const toEl = document.getElementById('to');
+    const dtEl = document.getElementById('datetime');
+    const submitBtn = document.getElementById('submit');
+    const results = document.getElementById('results');
+    const fillExample = document.getElementById('fillExample');
+
+    fillExample.addEventListener('click', () => {
+      fromEl.value = 'Bastille';
+      toEl.value = 'République';
+    });
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      results.innerHTML = `<p class="muted">Recherche en cours…</p>`;
+      submitBtn.disabled = true;
+      try {
+        const data = await fetchJourneys(fromEl.value.trim(), toEl.value.trim(), dtEl.value ? new Date(dtEl.value).toISOString().slice(0,16) : '');
+        // Le backend renvoie déjà trié (plus rapide → plus lent)
+        results.innerHTML = renderTable(data);
+      } catch (err) {
+        console.error(err);
+        results.innerHTML = `<p class="muted">Erreur&nbsp;: ${htmlEscape(err.message)}</p>
+          <div class="hint small">Vérifiez que <code>/api/resolve-journeys</code> est bien en place. En dépannage, vous pouvez appeler directement <code>/api/journeys?from=2.369;48.853&to=2.363;48.867</code>.</div>`;
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+
+    // Option : pré-remplir depuis la query string ?from=...&to=...
+    (function bootstrapFromQuery() {
+      const u = new URL(location.href);
+      const qFrom = u.searchParams.get('from');
+      const qTo = u.searchParams.get('to');
+      if (qFrom) fromEl.value = qFrom;
+      if (qTo) toEl.value = qTo;
+      if (qFrom && qTo) form.requestSubmit();
+    })();
+  </script>
+</body>
+</html>

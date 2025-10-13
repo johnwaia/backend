@@ -99,12 +99,53 @@ public class TransportService {
     return primGetJson(path, qParams);
 }
 
-public Mono<JsonNode> stopPointsOfArea(String stopAreaId, int count) {
-    Map<String, String> q = new LinkedHashMap<>();
-    if (count > 0) q.put("count", String.valueOf(count));
-    String[] path = {"navitia", "stop_areas", stopAreaId, "stop_points"};
-    return primGetJson(path, q);
-}
+    public Mono<JsonNode> stopPointsOfArea(String stopAreaId, int count) {
+        Map<String, String> q = new LinkedHashMap<>();
+        if (count > 0) q.put("count", String.valueOf(count));
+        String[] path = {"navitia", "stop_areas", stopAreaId, "stop_points"};
+        return primGetJson(path, q);
+    }
+    
+    private static String normalizeCoord(String maybeCoord) {
+        if (maybeCoord == null) return null;
+        // si format "lon,lat" -> "lon;lat"
+        if (maybeCoord.matches("^\\s*-?\\d+(?:\\.\\d+)?\\s*,\\s*-?\\d+(?:\\.\\d+)?\\s*$")) {
+            return maybeCoord.replace(",", ";").replaceAll("\\s+", "");
+        }
+        return maybeCoord;
+    }
+
+    public Mono<JsonNode> journeys(String from, String to, Integer count, String datetime, boolean realtime) {
+        Map<String, String> q = new LinkedHashMap<>();
+        String fromN = normalizeCoord(from);
+        String toN   = normalizeCoord(to);
+
+        if (fromN != null && !fromN.isBlank()) q.put("from", fromN);
+        if (toN   != null && !toN.isBlank())   q.put("to", toN);
+        if (count != null && count > 0)        q.put("count", String.valueOf(count));
+        if (datetime != null && !datetime.isBlank()) q.put("datetime", datetime);
+        if (realtime) q.put("data_freshness", "realtime");
+
+        String[] path = {"navitia", "journeys"};
+        return primGetJson(path, q);
+    }
+
+   public Mono<JsonNode> places(String q, String types, Integer count) {
+    Map<String, String> params = new LinkedHashMap<>();
+    params.put("q", q);
+    // Navitia accepte plusieurs type[] ; on les envoie séparément si valeur CSV
+    if (types != null && !types.isBlank()) {
+        for (String t : types.split(",")) {
+            String tt = t.trim();
+            if (!tt.isEmpty()) params.put("type[]", tt);
+        }
+    }
+    if (count != null && count > 0) {
+        params.put("count", String.valueOf(count));
+    }
+    String[] path = {"navitia", "places"};
+    return primGetJson(path, params);
+} 
 
 
 }
