@@ -21,14 +21,16 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
-
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
 @RestController
-@CrossOrigin(origins = "http://localhost:5173")
+@CrossOrigin(origins = { "http://localhost:5173", "http://127.0.0.1:5173" })
 @RequestMapping("/api")
 public class TransportController {
 
@@ -63,7 +65,7 @@ public class TransportController {
                 .map(ResponseEntity::ok);
     }
 
-    /* =========== Journeys (vues triées du plus rapide au plus lent) =========== */
+    /* =========== Journeys (vues) =========== */
     @GetMapping("/journeys")
     public Mono<ResponseEntity<List<JourneyView>>> journeys(
             @RequestParam String from,
@@ -77,7 +79,7 @@ public class TransportController {
                 .map(ResponseEntity::ok);
     }
 
-    /* ======= Résoudre texte -> ID/coord puis calculer journeys (front helper) ======= */
+    /* ======= Résoudre texte -> ID/coord puis calculer journeys (helper front) ======= */
     @GetMapping("/resolve-journeys")
     public Mono<ResponseEntity<List<JourneyView>>> resolveJourneys(
             @RequestParam String fromQ,
@@ -111,7 +113,22 @@ public class TransportController {
                 });
     }
 
-    /* ================= Dernier métro de la journée (fin de service) ================= */
+    /* ===================== Handlers 400 lisibles ===================== */
+    @ExceptionHandler({ MissingServletRequestParameterException.class, MethodArgumentTypeMismatchException.class })
+    public ResponseEntity<Map<String, String>> handleBadRequest(Exception e) {
+        Map<String, String> body = new LinkedHashMap<>();
+        body.put("error", "BAD_REQUEST");
+        body.put("message", e.getMessage());
+        return ResponseEntity.badRequest().body(body);
+    }
+
+    private static boolean sameMinute(ZonedDateTime a, ZonedDateTime b){
+    if (a == null || b == null) return false;
+    return a.truncatedTo(ChronoUnit.MINUTES)
+            .equals(b.truncatedTo(ChronoUnit.MINUTES));
+}
+
+    /* ================= Dernier métro/RER de la journée ================= */
     @GetMapping("/journeys/last-of-day")
     public Mono<ResponseEntity<List<JourneyView>>> lastMetroOfDay(
             @RequestParam String fromQ,
@@ -120,7 +137,7 @@ public class TransportController {
             @RequestParam(required = false) String datetime,
             @RequestParam(required = false, defaultValue = "true") boolean realtime
     ) {
-        // 1) Résolution des lieux
+        // 1) Résolution des lieux (id Navitia ou coordonnées lon;lat)
         Mono<String> fromIdMono = transportService.places(fromQ, "stop_point,stop_area,address,poi", 1)
                 .map(PlaceMapper::map)
                 .map(list -> list.isEmpty() ? null :
@@ -140,161 +157,200 @@ public class TransportController {
                     if (from == null || to == null) {
                         return Mono.just(ResponseEntity.badRequest().build());
                     }
-                    int k = Math.max(count != null ? count : 8, 8);
 
-                    // 2) On récupère des itinéraires candidats
+                    final int k = Math.max(count != null ? count : 8, 8);
+
+                    // 2) Itinéraires candidats
                     return transportService.journeys(from, to, k, datetime, realtime)
                             .map(JourneyMapper::mapJourneys)
                             .flatMapMany(Flux::fromIterable)
 
-                            // 3) Pour chaque itinéraire, vérifier si sa dernière section métro
-                            //    correspond à la DERNIÈRE desserte de la journée pour cette ligne.
+                            // 3) Pour chaque itinéraire, vérifier si SA dernière section Métro/RER
                             .flatMap(journey -> {
-                                final SectionView lastMetro = findLastMetro(journey.sections);
-                                if (lastMetro == null || lastMetro.fromStopPointId == null) {
-                                    return Mono.empty(); // pas de métro sur ce trajet
+                                final SectionView lastMr = lastMetroOrRerSection(journey.sections);
+                                if (lastMr == null) return Mono.empty(); // pas de métro/RER
+
+                                // 0) Résoudre un stopId exploitable
+                                Mono<String> stopIdMono;
+                                if (lastMr.fromStopPointId != null && !lastMr.fromStopPointId.isBlank()) {
+                                    stopIdMono = Mono.just(lastMr.fromStopPointId);
+                                } else {
+                                    // Fallback via places(stop_point|stop_area)
+                                    final String query = (lastMr.fromName != null && !lastMr.fromName.isBlank())
+                                            ? lastMr.fromName
+                                            : (journey.sections != null && !journey.sections.isEmpty()
+                                                ? journey.sections.get(0).fromName : null);
+                                    if (query == null || query.isBlank()) return Mono.empty();
+
+                                    stopIdMono = transportService.places(query, "stop_point,stop_area", 3)
+                                            .map(PlaceMapper::map)
+                                            .map(list -> {
+                                                if (list.isEmpty()) return null;
+                                                for (var p : list) {
+                                                    if (p.id != null && p.id.startsWith("stop_point")) return p.id;
+                                                }
+                                                for (var p : list) {
+                                                    if (p.id != null && p.id.startsWith("stop_area")) return p.id;
+                                                }
+                                                return null;
+                                            });
                                 }
 
-                                final String startIso = (lastMetro.departureIso != null && !lastMetro.departureIso.isBlank())
-                                        ? lastMetro.departureIso
-                                        : (datetime != null && !datetime.isBlank() ? datetime : ZonedDateTime.now(PARIS_TZ).toString());
+                                // 1) Fenêtre temporelle
+                                final String startIso = notBlank(lastMr.departureIso)
+                                        ? lastMr.departureIso
+                                        : (notBlank(datetime) ? datetime : ZonedDateTime.now(PARIS_TZ).toString());
 
                                 final String endIso = endOfServiceIso(startIso);
-                                final int duration = Math.max(300, secondsBetween(startIso, endIso)); // >= 5 min
+                                final int durationSec = Math.max(300, secondsBetween(startIso, endIso)); // >= 5 min
 
-                                return transportService.departures(lastMetro.fromStopPointId, startIso, duration, realtime)
-                                        .map(root -> {
-                                            JsonNode deps = root.get("departures");
-                                            ZonedDateTime bestTime = null;
+                                // 2) Appel departures & matching
+                                return stopIdMono
+                                        .filter(Objects::nonNull)
+                                        .flatMap(stopId ->
+                                                transportService.departures(stopId, startIso, durationSec, realtime)
+                                                        .flatMap(root -> {
+                                                            JsonNode deps = root.get("departures");
+                                                            ZonedDateTime latest = null;
 
-                                            final String targetLineId = lastMetro.lineId;
-                                            final String targetCode   = lastMetro.lineCode;
-                                            final String targetDir    = lastMetro.direction;
+                                                            final String targetLineId = emptyToNull(lastMr.lineId);
+                                                            final String targetCode   = emptyToNull(lastMr.lineCode);
+                                                            final String targetDir    = emptyToNull(lastMr.direction);
 
-                                            if (deps != null && deps.isArray()) {
-                                                for (JsonNode d : deps) {
-                                                    JsonNode di = d.get("display_informations");
-                                                    if (di == null || di.isNull()) continue;
+                                                            if (deps != null && deps.isArray()) {
+                                                                for (JsonNode d : deps) {
+                                                                    JsonNode di = d.get("display_informations");
+                                                                    if (di == null || di.isNull()) continue;
+                                                                    if (!isMetroOrRer(di)) continue;
 
-                                                    String physical = safeText(di, "physical_mode");
-                                                    if (physical == null || !physical.toLowerCase().contains("metro")) continue;
+                                                                    String code = safeText(di, "code");
+                                                                    String dir  = safeText(di, "direction");
+                                                                    String lineId = null;
+                                                                    JsonNode line = di.get("line");
+                                                                    if (line != null && !line.isNull()) {
+                                                                        lineId = safeText(line, "id");
+                                                                    }
 
-                                                    String code = safeText(di, "code");
-                                                    String dir  = safeText(di, "direction");
-                                                    String lineId = null;
-                                                    JsonNode line = di.get("line");
-                                                    if (line != null && !line.isNull()) {
-                                                        lineId = safeText(line, "id");
-                                                    }
+                                                                    if (!sameLineAndDir(targetLineId, targetCode, targetDir, lineId, code, dir))
+                                                                        continue;
 
-                                                    boolean match = false;
-                                                    if (targetLineId != null && lineId != null) {
-                                                        match = targetLineId.equals(lineId);
-                                                    } else if (targetCode != null && code != null) {
-                                                        match = targetCode.equalsIgnoreCase(code);
-                                                    }
-                                                    if (match && targetDir != null && dir != null) {
-                                                        match = targetDir.equalsIgnoreCase(dir);
-                                                    }
-                                                    if (!match) continue;
+                                                                    String nav = safeText(d, "stop_date_time", "departure_date_time");
+                                                                    if (nav == null) continue;
+                                                                    ZonedDateTime zdt = parseNavitia(nav);
+                                                                    if (latest == null || zdt.isAfter(latest)) {
+                                                                        latest = zdt;
+                                                                    }
+                                                                }
+                                                            }
 
-                                                    String nav = safeText(d, "stop_date_time", "departure_date_time");
-                                                    if (nav == null) continue;
-                                                    ZonedDateTime zdt = parseNavitia(nav);
-                                                    if (bestTime == null || zdt.isAfter(bestTime)) {
-                                                        bestTime = zdt;
-                                                    }
-                                                }
-                                            }
-
-                                            // Conserver l'itinéraire uniquement si l'heure de départ de sa dernière section métro
-                                            // correspond EXACTEMENT à la dernière desserte trouvée.
-                                            if (bestTime != null) {
-                                                ZonedDateTime itDep = parseIsoOrNow(lastMetro.departureIso);
-                                                if (itDep.equals(bestTime)) {
-                                                    return journey;
-                                                }
-                                            }
-                                            return null;
-                                        })
-                                        .filter(Objects::nonNull);
+                                                            if (latest != null) {
+                                                                ZonedDateTime itDep = parseIsoOrNow(lastMr.departureIso);
+                                                                if (sameMinute(itDep, latest)) {
+                                                                    return Mono.just(journey); // ✅ pas de null
+                                                                }
+                                                            }
+                                                            return Mono.empty(); // ✅ pas de null
+                                                        })
+                                        );
                             })
                             .collectList()
                             .map(ResponseEntity::ok);
                 });
     }
 
-    /* ===================== Handlers 400 lisibles ===================== */
-    @ExceptionHandler({ MissingServletRequestParameterException.class, MethodArgumentTypeMismatchException.class })
-    public ResponseEntity<Map<String, String>> handleBadRequest(Exception e) {
-        Map<String, String> body = new LinkedHashMap<>();
-        body.put("error", "BAD_REQUEST");
-        body.put("message", e.getMessage());
-        return ResponseEntity.badRequest().body(body);
-    }
+    /* ===================== Helpers ===================== */
 
-    /* ============================ Helpers ============================ */
+    private static boolean notBlank(String s){ return s != null && !s.isBlank(); }
+    private static String emptyToNull(String s){ return (s == null || s.isBlank()) ? null : s; }
 
     private static final ZoneId PARIS_TZ = ZoneId.of("Europe/Paris");
 
-    /** Retourne la dernière section "métro" d'un itinéraire (ou null). */
-    private static SectionView findLastMetro(List<SectionView> sections) {
-        if (sections == null) return null;
-        for (int i = sections.size() - 1; i >= 0; i--) {
+    private static String endOfServiceIso(String anyIso){
+        // Fin de service: 03:59:59 du lendemain (IDFM)
+        ZonedDateTime base = parseIsoOrNow(anyIso).withZoneSameInstant(PARIS_TZ);
+        ZonedDateTime eod = base.toLocalDate().plusDays(1).atTime(3, 59, 59).atZone(PARIS_TZ);
+        return eod.toString();
+    }
+
+    private static int secondsBetween(String isoStart, String isoEnd){
+        ZonedDateTime a = parseIsoOrNow(isoStart);
+        ZonedDateTime b = parseIsoOrNow(isoEnd);
+        return (int) Duration.between(a, b).getSeconds();
+    }
+
+    private static ZonedDateTime parseIsoOrNow(String iso){
+        if (iso == null || iso.isBlank()) return ZonedDateTime.now(PARIS_TZ);
+        try {
+            // supporte "2025-10-20T16:32+02:00[Europe/Paris]"
+            return ZonedDateTime.parse(iso);
+        } catch (Exception e) {
+            return ZonedDateTime.now(PARIS_TZ);
+        }
+    }
+
+    private static ZonedDateTime parseNavitia(String yyyymmddThhmmss){
+        // "yyyyMMdd'T'HHmmss" en Europe/Paris
+        DateTimeFormatter f = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss");
+        LocalDateTime ldt = LocalDateTime.parse(yyyymmddThhmmss, f);
+        return ldt.atZone(PARIS_TZ);
+    }
+
+    private static String safeText(JsonNode node, String... path){
+        if (node == null) return null;
+        JsonNode cur = node;
+        for (String p : path){
+            cur = cur.get(p);
+            if (cur == null || cur.isNull()) return null;
+        }
+        String s = cur.asText(null);
+        return (s != null && !s.isBlank()) ? s : null;
+    }
+
+    private static boolean isMetroOrRer(JsonNode displayInfos){
+        // On check d'abord physical_mode, sinon commercial_mode
+        String physical = safeText(displayInfos, "physical_mode");
+        String commercial = safeText(displayInfos, "commercial_mode");
+        String s = (physical != null ? physical : commercial);
+        if (s == null) return false;
+        String p = s.toLowerCase(Locale.ROOT);
+        // cas fréquents: "Metro", "Métro", "RER", "Rail", "Train", "RapidTransit", "Suburban rail"
+        return p.contains("metro") || p.contains("métro") || p.contains("rer")
+                || p.contains("rail") || p.contains("train")
+                || p.contains("rapid") || p.contains("suburban");
+    }
+
+    private static boolean sameLineAndDir(
+            String targetLineId, String targetCode, String targetDir,
+            String lineId, String code, String dir
+    ){
+        boolean match = false;
+        if (targetLineId != null && lineId != null) {
+            match = targetLineId.equals(lineId);
+        } else if (targetCode != null && code != null) {
+            match = targetCode.equalsIgnoreCase(code);
+        }
+        if (match && targetDir != null && dir != null) {
+            // certaines API renvoient "vers ..." -> comparer en ignorant casse/espaces
+            match = targetDir.trim().equalsIgnoreCase(dir.trim());
+        }
+        return match;
+    }
+
+    // Dernière section de type Métro/RER (dans l’itinéraire)
+    private static SectionView lastMetroOrRerSection(List<SectionView> sections){
+        if (sections == null || sections.isEmpty()) return null;
+        for (int i = sections.size() - 1; i >= 0; i--){
             SectionView s = sections.get(i);
-            String mode = (s.mode == null ? "" : s.mode.toLowerCase());
-            if ("public_transport".equals(s.type) && (mode.contains("métro") || mode.contains("metro"))) {
+            if (s == null) continue;
+            if (!"public_transport".equalsIgnoreCase(s.type)) continue;
+            String m = s.mode != null ? s.mode.toLowerCase(Locale.ROOT) : "";
+            if (m.contains("rer") || m.contains("metro") || m.contains("métro")) {
                 return s;
             }
         }
         return null;
     }
 
-    /** Fin de service = même jour (ou J+1) à 03:59:59 Europe/Paris. */
-    private static String endOfServiceIso(String startIso) {
-        ZonedDateTime start = parseIsoOrNow(startIso);
-        ZonedDateTime end = start.withHour(3).withMinute(59).withSecond(59).withNano(0);
-        if (!end.isAfter(start)) end = end.plusDays(1);
-        return end.toString();
-    }
+    
 
-    /** Différence en secondes entre deux instants ISO. */
-    private static int secondsBetween(String startIso, String endIso) {
-        return (int) Duration.between(parseIsoOrNow(startIso), parseIsoOrNow(endIso)).getSeconds();
-    }
-
-    /** Parse ISO (accepte "...[Europe/Paris]" ou local), fallback = now Paris. */
-    private static ZonedDateTime parseIsoOrNow(String iso) {
-        if (iso == null || iso.isBlank()) return ZonedDateTime.now(PARIS_TZ);
-        try {
-            return ZonedDateTime.parse(iso);
-        } catch (Exception ignore) {
-            try {
-                return ZonedDateTime.of(LocalDateTime.parse(iso), PARIS_TZ);
-            } catch (Exception e2) {
-                return ZonedDateTime.now(PARIS_TZ);
-            }
-        }
-    }
-
-    /** Récupère un champ texte simple. */
-    private static String safeText(JsonNode node, String field) {
-        if (node == null) return null; JsonNode n = node.get(field);
-        return (n == null || n.isNull()) ? null : n.asText();
-    }
-
-    /** Récupère un champ texte sous un parent. */
-    private static String safeText(JsonNode node, String parent, String field) {
-        if (node == null) return null;
-        JsonNode p = node.get(parent);
-        if (p == null || p.isNull()) return null;
-        JsonNode f = p.get(field);
-        return (f == null || f.isNull()) ? null : f.asText();
-    }
-
-    /** Parse un datetime Navitia "yyyyMMdd'T'HHmmss" en Europe/Paris. */
-    private static ZonedDateTime parseNavitia(String nav) {
-        java.time.format.DateTimeFormatter F = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss");
-        return ZonedDateTime.of(LocalDateTime.parse(nav, F), PARIS_TZ);
-    }
 }
